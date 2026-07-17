@@ -6,6 +6,7 @@
 #include "esphome/core/gpio.h"
 #include "esphome/core/preferences.h"
 #include "esphome/components/uart/uart.h"
+#include "esphome/components/i2c/i2c.h"
 #include "esphome/components/climate/climate.h"
 #include "esphome/components/switch/switch.h"
 #include "esphome/components/select/select.h"
