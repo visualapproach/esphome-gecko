@@ -1,35 +1,32 @@
 <p align="center"><img src="https://github.com/zteifel/esphome-gecko/blob/master/logo_small.png" alt="Smart Spa Heating" width="400"><img src="https://github.com/zteifel/smart-spa-heating/blob/main/logo_small.png" alt="Smart Spa Heating" width="400"></p>
 
 
-Home Assistant integration for Gecko spa systems using ESP32-S2 and Arduino Nano Clone as an I2C proxy. Tested together with a Gecko IN.YE-3-H3.0 (YE-3-CE) spa controller. Feel free to combine with my home assistant integration for smart heating based on electricty price [Smart Spa Heating Integration](https://github.com/zteifel/smart-spa-heating).
+Home Assistant integration for Gecko spa systems, using a single ESP32 on the spa's I2C bus. The protocol was worked out with a Gecko IN.YE-3-H3.0 (YE-3-CE) spa controller. Feel free to combine with the home assistant integration for smart heating based on electricity price [Smart Spa Heating Integration](https://github.com/zteifel/smart-spa-heating).
+
+This is a fork of [zteifel/esphome-gecko](https://github.com/zteifel/esphome-gecko), which uses an Arduino Nano between the ESP32 and the spa. This fork does not need the Arduino.
+
+> **Status:** the direct I2C connection compiles, but has not been tested on a spa yet. Start with `listen_only: true`.
 
 ## Architecture
 
 ```
-┌─────────────────┐     UART      ┌──────────────────┐     I2C     ┌─────────────┐
-│   ESP32-S2      │◄─────────────►│  Arduino Nano    │◄───────────►│  Gecko Spa  │
-│                 │   (115200)    │   (I2C Proxy)    │   (0x17)    │             │
-│ - All protocol  │               │                  │             │             │
-│   logic         │  TX:hex\n     │ - Hex decode     │             │             │
-│ - Home Assistant│  ─────────►   │ - Forward to I2C │             │             │
-│ - OTA updates   │               │                  │             │             │
-│                 │  RX:len:hex\n │ - Forward I2C RX │             │             │
-│                 │  ◄────────    │   as hex         │             │             │
-└─────────────────┘               └──────────────────┘             └─────────────┘
+┌──────────────────┐   I2C, 3.3 V   ┌───────────┐    I2C, 5 V    ┌─────────────┐
+│ ESP32-S3 / ESP32 │◄──────────────►│  ISO1540  │◄──────────────►│  Gecko Spa  │
+│ ESPHome, WiFi    │                │  isolator │     (0x17)     │   CO port   │
+└──────────────────┘                └───────────┘                └─────────────┘
 ```
 
-**Key Design Decision:** The Arduino acts as a "dumb" I2C proxy. All protocol encoding/decoding happens on the ESP32, which can be updated over WiFi (OTA). This eliminates the need to physically access the spa for firmware updates and make uses of the arduino i2c capability how handlings the multi-master and large i2c messages.
+The spa and the ESP32 take turns being master on the bus, and both use address 0x17. The ESP32 is a slave by default. To send a message it waits until the bus is idle, becomes master for that one message, and goes back to being a slave.
 
 ## Table of Contents
 
 1. [Installation](#installation)
 2. [Hardware Build](#hardware-build)
-3. [UART Proxy Protocol](#uart-proxy-protocol)
-4. [I2C Protocol](#i2c-protocol)
-5. [Buy me a coffee](#buy-me-a-coffee)
-6. [TODO](#todo)
-7. [Troubleshooting](#troubleshoot)
-8. [Credits](#credits)
+3. [I2C Protocol](#i2c-protocol)
+4. [TODO](#todo)
+5. [Troubleshooting](#troubleshooting)
+6. [Credits](#credits)
+7. [Buy me a coffee](#buy-me-a-coffee)
 
 ---
 
@@ -39,68 +36,7 @@ Home Assistant integration for Gecko spa systems using ESP32-S2 and Arduino Nano
 
 1. **Set up hardware** - See [Hardware Build](#hardware-build) section below
 
-2. **Flash the Arduino Nano** - Choose one of the following options:
-
-   **Option A: Use Precompiled Binary (Recommended)**
-
-   Download `arduino-i2c-proxy-atmega328p.hex` from the [GitHub Releases](https://github.com/zteifel/esphome-gecko/releases) page (or from `arduino/` folder).
-
-   Flash using avrdude:
-   ```bash
-   # Install avrdude (Ubuntu/Debian)
-   sudo apt install avrdude
-
-   # For Nano Clone (new bootloader) - 115200 baud
-   avrdude -v -patmega328p -carduino -P/dev/ttyUSB0 -b115200 -D -Uflash:w:arduino-i2c-proxy-atmega328p.hex:i
-
-   # For Original Arduino Nano (old bootloader) - 57600 baud
-   avrdude -v -patmega328p -carduino -P/dev/ttyUSB0 -b57600 -D -Uflash:w:arduino-i2c-proxy-atmega328p.hex:i
-   ```
-
-   > **Tip:** Most cheap Nano clones from AliExpress/Amazon use the new bootloader (115200 baud). If upload fails, try 57600 baud for original Nanos with old bootloader.
-
-   **Option B: Build from Source with PlatformIO**
-
-   The Arduino Wire library has a default 32-byte I2C buffer, but the spa sends messages up to 78 bytes. You **must** patch the Wire library to increase this buffer.
-
-   1. Install PlatformIO:
-      ```bash
-      pip install platformio
-      ```
-
-   2. Initialize the project to download dependencies:
-      ```bash
-      cd arduino
-      pio run
-      ```
-
-   3. **Patch the Wire library** - Edit the twi.h file to increase the buffer size:
-      ```bash
-      # Find your PlatformIO packages directory (usually ~/.platformio/packages/)
-      # Edit the twi.h file:
-      nano ~/.platformio/packages/framework-arduino-avr/libraries/Wire/src/utility/twi.h
-      ```
-
-      Find the line:
-      ```c
-      #ifndef TWI_BUFFER_LENGTH
-      #define TWI_BUFFER_LENGTH 32
-      ```
-
-      Change `32` to `128`:
-      ```c
-      #ifndef TWI_BUFFER_LENGTH
-      #define TWI_BUFFER_LENGTH 128
-      ```
-
-   4. Build and upload:
-      ```bash
-      pio run -t upload
-      ```
-
-   > **Why is patching needed?** The `-DTWI_BUFFER_LENGTH=128` build flag in `platformio.ini` should override this value, but some PlatformIO versions don't apply it correctly. Patching the source file directly ensures the buffer is always 128 bytes.
-
-3. **Create a secrets.yaml file** with your credentials:
+2. **Create a secrets.yaml file** with your credentials:
    ```yaml
    wifi_ssid: "YourWiFiName"
    wifi_password: "YourWiFiPassword"
@@ -109,141 +45,56 @@ Home Assistant integration for Gecko spa systems using ESP32-S2 and Arduino Nano
    ```
    Generate the API key with: `openssl rand -base64 32`
 
-4. **Create your ESPHome configuration** - This component can be installed directly from GitHub:
+3. **Choose a configuration** and check that `sda` and `scl` match your wiring:
+
+   | File | Board |
+   |------|-------|
+   | `esphome/spa-controller.yaml` | ESP32-S3 |
+   | `esphome/spa-controller-esp32.yaml` | Original ESP32 |
+   | `esphome/spa-controller-olimex.yaml` | Olimex ESP32-POE-ISO, Ethernet |
+   | `example.yaml` | Minimal example that fetches the component from GitHub |
+
+4. **Flash and add to Home Assistant**:
+   ```bash
+   cd esphome
+   esphome run spa-controller.yaml
+   ```
+   The device will appear in Home Assistant under **Settings → Devices & Services → ESPHome**.
+
+5. **Test in steps.** The configurations start with `listen_only: true`: the ESP32 acknowledges what the spa sends, but never sends a message itself. When the log shows received messages (`FULL-RX`), set it to `false`. The spa may stay silent until it is asked for its status, so if nothing has arrived after a few minutes and the wiring is checked, continue with `false` anyway. Then try the light first, and temperature and pumps last.
+
+### Component options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `sda`, `scl` | required | I2C pins |
+| `listen_only` | `false` | Never send messages to the spa |
+| `notif_date_format` | `Y-M-D` | Date order in the maintenance reminders, `Y-M-D` or `D-M-Y` |
+| `time_id` | none | Time source for setting the spa clock |
+| `clock_sync` | `false` | Set the spa clock automatically, see [Spa Clock Sync](#spa-clock-sync) |
+
+### Spa Clock Sync
+
+The spa clock drifts (and reminders roll over at the spa's midnight). The component can set it
+from an ESPHome `time` source, either from the *Sync Spa Clock* button or automatically when it
+is more than 2 minutes off (at most once per hour):
 
 ```yaml
-substitutions:
-  device_name: spa-controller
+time:
+  - platform: homeassistant
+    id: ha_time
 
-esphome:
-  name: ${device_name}
-  friendly_name: Spa Controller
-
-esp32:
-  board: featheresp32-s2
-  framework:
-    type: arduino
-
-# Import Gecko Spa component from GitHub
-external_components:
-  - source: github://zteifel/esphome-gecko
-    components: [gecko_spa]
-
-logger:
-  level: DEBUG
-  baud_rate: 0
-
-wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
-
-api:
-  encryption:
-    key: !secret api_encryption_key
-
-ota:
-  platform: esphome
-  password: !secret ota_password
-
-# UART connection to Arduino I2C Proxy
-uart:
-  id: arduino_uart
-  tx_pin: GPIO5
-  rx_pin: GPIO16
-  baud_rate: 115200
-  rx_buffer_size: 512
-
-# Gecko Spa component
 gecko_spa:
   id: spa
-  uart_id: arduino_uart
-
-# Climate control
-climate:
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    name: "Spa"
-
-# Switches
-switch:
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    type: light
-    name: "Spa Light"
-    icon: "mdi:lightbulb"
-
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    type: pump
-    name: "Spa Pump"
-    icon: "mdi:pump"
-
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    type: circulation
-    name: "Spa Circulation"
-    icon: "mdi:rotate-3d-variant"
-
-# Program selector
-select:
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    name: "Spa Program"
-    icon: "mdi:format-list-bulleted"
-
-# Status sensors
-binary_sensor:
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    type: standby
-    name: "Spa Standby"
-    icon: "mdi:power-standby"
-
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    type: connected
-    name: "Spa Connected"
-    device_class: connectivity
-
-# Spa internal clock and maintenance reminder due dates
-text_sensor:
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    type: spa_time
-    name: "Spa Time"
-    icon: "mdi:clock-outline"
-
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    type: rinse_filter
-    name: "Rinse Filter Due"
-    icon: "mdi:air-filter"
-
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    type: clean_filter
-    name: "Clean Filter Due"
-    icon: "mdi:air-filter"
-
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    type: change_water
-    name: "Change Water Due"
-    icon: "mdi:water-sync"
-
-  - platform: gecko_spa
-    gecko_spa_id: spa
-    type: spa_checkup
-    name: "Spa Checkup Due"
-    icon: "mdi:wrench-clock"
+  sda: GPIO8
+  scl: GPIO9
+  time_id: ha_time
+  clock_sync: true  # optional, default false
 ```
 
-5. **Flash and add to Home Assistant**:
-   ```bash
-   esphome run your-config.yaml
-   ```
-
-6. The device will appear in Home Assistant under **Settings → Devices & Services → ESPHome**
+The command uses the same layout as the spa's clock message (year, month, day, weekday, hour,
+minute, second). The spa replies `… 01 00 03`. Automatic syncs are sent 10 s after a GO
+handshake: a clock command sent immediately after the handshake is acknowledged but ignored.
 
 ### Home Assistant Entities
 
@@ -253,152 +104,49 @@ After installation, you'll have these entities:
 |--------|------|-------------|
 | Spa | Climate | Temperature control with current/target display |
 | Spa Light | Switch | Control spa light |
-| Spa Pump | Switch | Control main pump |
+| Spa Pump 1-4 | Switch | Control pumps (3 and 4 are experimental) |
 | Spa Circulation | Switch | Control circulation pump |
 | Spa Program | Select | Choose program (Away, Standard, Energy, Super Energy, Weekend) |
 | Spa Standby | Binary Sensor | Standby mode status |
 | Spa Connected | Binary Sensor | Connection status to spa |
-| Spa Time | Text Sensor | Spa's internal clock (DD/MM HH:MM:SS) |
+| Spa Time | Text Sensor | Spa's internal clock (YYYY-MM-DD HH:MM:SS, or HH:MM:SS if the pack sends no date) |
 | Spa Rinse Filter Due | Text Sensor | Due date for filter rinse (YYYY-MM-DD) |
 | Spa Clean Filter Due | Text Sensor | Due date for filter clean (YYYY-MM-DD) |
 | Spa Change Water Due | Text Sensor | Due date for water change (YYYY-MM-DD) |
 | Spa Checkup Due | Text Sensor | Due date for spa checkup (YYYY-MM-DD) |
 | Refresh Spa Status | Button | Manually request status update |
-| Reset Arduino | Button | Reset the Arduino I2C proxy remotely |
+| Restart I2C | Button | Restart the I2C driver |
+| Sync Spa Clock | Button | Set the spa clock from Home Assistant time (needs `time_id`) |
 
 ---
 
 ## Hardware Build
 
-### Components Required
+| Component | Notes |
+|-----------|-------|
+| ESP32-S3 (recommended) or original ESP32 | The S3 can hold the clock while it prepares an answer to the spa. The original ESP32 can't, so its answer is loaded in advance. |
+| ISO1540 I2C isolator | Not ISO1541: the clock must also pass in both directions. |
 
-| Component | Description | Notes |
-|-----------|-------------|-------|
-| Adafruit Feather ESP32-S2 | WiFi microcontroller | Handles Home Assistant communication |
-| Arduino Nano Clone | I2C bridge | 5V logic for spa I2C bus |
-| Voltage Divider Resistors | 2.7kΩ + 5.6kΩ | Level shifting Arduino TX → ESP32 RX |
-| Dupont Wires | Various | Connections between components |
+ESP8266 is not supported.
 
-### Pin Connections
-#### ESP32-S2 to Arduino Nano Clone (UART + Reset)
+**Do not connect the ESP32 directly to the spa.** The bus appears to run at 5 V, and ESP32 pins only tolerate 3.3 V.
 
-| ESP32-S2 Pin | Arduino Nano Clone Pin | Notes |
-|--------------|------------------|-------|
-| GPIO5 (TX) | RX (D0) | Direct connection (3.3V → 5V tolerant) |
-| GPIO16 (RX) | TX (D1) | Via voltage divider (5V → 3.3V) |
-| GPIO17 | RST | Arduino reset (directly, no resistor needed) |
-| GND | GND | Common ground required |
+### Connections
 
-> **Arduino Reset:** GPIO17 directly connects to the Arduino RST pin. This allows resetting the Arduino from Home Assistant without physical access. The RST pin is active-LOW and has an internal pull-up resistor.
+| ESP32-S3 | Original ESP32 | ISO1540 side 1 | ISO1540 side 2 | Spa CO port |
+|----------|----------------|----------------|----------------|-------------|
+| GPIO8 | GPIO21 | SDA1 | SDA2 | 3 (SDA) |
+| GPIO9 | GPIO22 | SCL1 | SCL2 | 2 (SCL) |
+| 3.3 V | 3.3 V | VCC1 | VCC2 | 5 V |
+| GND | GND | GND1 | GND2 | 8 (GND) |
 
-#### Voltage Divider Circuit (Arduino TX → ESP32 RX)
+- Side 1 needs pull-ups to 3.3 V on SDA and SCL, for example 2.2 kΩ. Keep those wires short.
+- Do not connect the ESP32's ground to the spa's ground, or the isolation is lost.
+- The pin numbers come from the picture below, which shows the plug end. Mirror them for the socket, and measure before you connect anything.
 
-```
-Arduino TX (D1) ----[2.7kΩ]----+---- ESP32 GPIO16 (RX)
-                               |
-                            [5.6kΩ]
-                               |
-                              GND
-```
-
-Output voltage: ~2.7V (within ESP32 3.3V logic threshold)
-
-#### Arduino Nano Clone to Spa I2C Bus
-
-| Arduino Nano Clone Pin | Spa Connector | Notes |
-|------------------|---------------|-------|
-| A4 (SDA) | SDA | I2C Data |
-| A5 (SCL) | SCL | I2C Clock |
-| GND | GND | Common ground |
-
-**Important:** Do NOT connect Arduino VCC to spa - power Arduino separately via USB or external supply.
-
-### Wiring Diagram
 Credits to agittins for the pictures
 
 <img src="./pictures/spa_pinouts.png" width="500"><img src="./pictures/spa_power.png" width="400">
-<img src="./pictures/arduino_nano_pinout.webp" width="350"><img src="./pictures/adafruit_esp32s2.png" width="550">
-
-```
-                    ┌─────────────────┐
-                    │   Gecko Spa     │
-                    │   Motherboard   │
-                    │                 │
-                    │  SDA  SCL  GND  │
-                    └───┬────┬────┬───┘
-                        │    │    │
-    ┌───────────────────┼────┼────┼───────────────────────┐
-    │                   │    │    │                       │
-    │  ┌────────────────┴────┴────┴────────────────────┐  │
-    │  │             Arduino Nano Clone                │  │
-    │  │                                               │  │
-    │  │  A4(SDA)  A5(SCL)  GND   TX(D1)  RX(D0)  RST  │  │
-    │  └──────────────────────────────┬───────┬────┬───┘  │
-    │                        |        │       │    │      │
-    │                        |     [2.7kΩ]    │    │      │
-    │                        |        │       │    │      │
-    │                        |─[5.6kΩ]┼       |    |      │ 
-    │                        |        │       │    |      │
-    │                        |        │       │    │      │
-    │                        |        |       │    │      │
-    │                        |        |       │    │      │
-    │  ┌─────────────────────┴────────┴───────┴────┴───┐  │
-    │  │                    GND     GPIO16 GPIO5 GPIO17│  │
-    │  │                                               │  │
-    │  │               Adafruit ESP32-S2               │  │
-    │  └───────────────────────────────────────────────┘  │
-    │                                                     │
-    └─────────────────────────────────────────────────────┘
-```
-
----
-
-## UART Proxy Protocol
-
-### Overview
-
-The Arduino acts as a transparent I2C proxy. The ESP32 sends raw I2C bytes as hex strings, and the Arduino forwards them to the I2C bus. Similarly, I2C messages received by the Arduino are sent to the ESP32 as hex strings.
-
-### Message Format
-
-- **Baud Rate:** 115200
-- **Data Bits:** 8
-- **Parity:** None
-- **Stop Bits:** 1
-- **Line Ending:** `\n` (LF)
-
-### Commands (ESP32 → Arduino)
-
-| Command | Description |
-|---------|-------------|
-| `TX:<hex>\n` | Send hex bytes to I2C bus at address 0x17 |
-| `PING\n` | Health check |
-
-**Example - Send light ON command:**
-```
-TX:170A0000001709000000000646525101330163\n
-```
-
-### Responses (Arduino → ESP32)
-
-| Message | Description |
-|---------|-------------|
-| `I2C_PROXY:V1\n` | Firmware version on boot |
-| `READY\n` | Arduino ready for commands |
-| `RX:<len>:<hex>\n` | Received I2C message (length in decimal, data in hex) |
-| `TX:OK\n` | I2C transmission acknowledged |
-| `TX:ERR:INVALID_HEX\n` | Invalid hex string |
-| `TX:ERR:TOO_LONG\n` | Message exceeds 128 bytes |
-| `PONG\n` | Response to PING |
-
-**Example - Received 78-byte status message:**
-```
-RX:78:17090000001709...4F\n
-```
-
-### Protocol Logic
-
-All spa protocol logic (GO responses, command encoding, status parsing) runs on the ESP32 in `spa_protocol.h`. This allows OTA updates without physical access to the spa.
 
 ---
 
@@ -419,7 +167,7 @@ The Gecko spa uses I2C for communication between components. The spa motherboard
 
 ### Multi-Master Operation
 
-Both the spa motherboard and the Arduino controller use address 0x17. The spa sends status updates to this address, and the controller sends commands to this address. This allows bidirectional communication without address conflicts.
+Both the spa motherboard and the ESP32 use address 0x17. The spa sends status updates to this address, and the controller sends commands to this address. This allows bidirectional communication without address conflicts.
 
 ### Message Checksums
 
@@ -458,13 +206,15 @@ After GO is sent, the spa responds with messages that must be acknowledged:
 3. **Spa sends another 33-byte config message**
 4. **Controller replies with ACK**
 5. **Spa sends 22-byte clock message** (byte[13] = 0x4B = 'K', contains date/time)
-   - Byte 15: Day (decimal)
-   - Byte 16: Month (decimal)
+   - Byte 14: Year (from 2000, e.g. 0x1A = 2026)
+   - Byte 15: Month
+   - Byte 16: Day
    - Byte 17: Day of week (0=Sun)
    - Byte 18: Hour (hex, 24h format)
    - Byte 19: Minutes (hex)
    - Byte 20: Seconds (hex)
    - Byte 21: Checksum
+   - Example: `… 4B 1A 0B 08 00 0F 11 19 5F` = 2026-11-08, Sunday, 15:17:25. Some packs send `FF` for the date bytes.
 6. **Controller replies with ACK**
 7. **Spa sends 15-byte "LO" message**: bytes[13-14] = 0x4C 0x4F = "LO"
 8. **Handshake complete** - status messages now flow normally
@@ -558,22 +308,27 @@ Indicates current program selection.
 
 #### Notification Message (77 bytes)
 
-Maintenance reminder data, sent with byte[6] = 0x0B.
+Maintenance reminder data, sent with byte[6] = 0x0B. The spa sends it when a reminder is
+**reset** (on the keypad, or by the spa itself), not when the menu is only viewed, so the
+component stores the last values in flash and restores them after a reboot.
 
 **Entry Format (6 bytes each, starting at byte 16):**
 
 ```
-[ID] [DD] [MM] [YY] [INTERVAL_LO] [INTERVAL_HI]
+[ID] [YY] [MM] [DD] [INTERVAL_LO] [INTERVAL_HI]
 ```
 
 | Byte | Description |
 |------|-------------|
 | ID | Notification type (see below) |
-| DD | Reset day (decimal, 1-31) |
-| MM | Reset month (decimal, 1-12) |
-| YY | Reset year (2-digit, e.g., 25 for 2025) |
+| YY | Reset year (from 2000, e.g. 0x1A = 2026) |
+| MM | Reset month (1-12) |
+| DD | Reset day (1-31) |
 | INTERVAL_LO | Interval low byte |
 | INTERVAL_HI | Interval high byte |
+
+The date is year-month-day, the same order as the clock message. If your dates look wrong,
+`notif_date_format: D-M-Y` on `gecko_spa` switches back to the old interpretation.
 
 **Notification IDs:**
 
@@ -588,7 +343,7 @@ Maintenance reminder data, sent with byte[6] = 0x0B.
 
 **Due Date Calculation:** `due_date = reset_date + interval_days`
 
-**Example:** Entry `01 09 12 25 1E 00` = Rinse Filter, reset Dec 9 2025, interval 30 days → due Jan 8 2026
+**Example:** Entry `01 1A 0B 08 1E 00` = Rinse Filter, reset 2026-11-08, interval 30 days → due 2026-12-08
 
 ---
 
@@ -642,23 +397,27 @@ Changes the spa program.
 Sets the target temperature for the spa.
 
 ```
-17 0A 00 00 00 17 09 00 00 00 00 00 07 46 52 51 00 01 02 [TEMP] [CHK]
-                                                         ^^^^   ^^^
-                                                         Raw temp value
+17 0A 00 00 00 17 09 00 00 00 00 00 07 46 52 51 00 01 [TEMP_HI] [TEMP_LO] [CHK]
+                                                      ^^^^^^^^^^^^^^^^^^
+                                                      16-bit big-endian raw temp
 ```
 
 **Temperature Encoding:**
 
+Same format as the temperatures in the status message: a big-endian 16-bit value in 1/18 °C units.
+
 ```
-TEMP_RAW = (temperature_celsius × 18) - 512
+TEMP_RAW = temperature_celsius × 18
 ```
 
-| Temperature | Calculation | Raw Value |
-|-------------|-------------|-----------|
-| 26.0°C | (26 × 18) - 512 = -44 | 0xD4 |
-| 36.5°C | (36.5 × 18) - 512 = 145 | 0x91 |
-| 37.0°C | (37 × 18) - 512 = 154 | 0x9A |
-| 40.0°C | (40 × 18) - 512 = 208 | 0xD0 |
+| Temperature | Calculation | Raw Value | Bytes |
+|-------------|-------------|-----------|-------|
+| 26.0°C | 26 × 18 = 468 | 0x01D4 | `01 D4` |
+| 36.5°C | 36.5 × 18 = 657 | 0x0291 | `02 91` |
+| 37.0°C | 37 × 18 = 666 | 0x029A | `02 9A` |
+| 40.0°C | 40 × 18 = 720 | 0x02D0 | `02 D0` |
+
+> Between 28.5°C and 42.6°C the high byte is always `0x02`, which is why it was earlier mistaken for a constant.
 
 **Example - Set 37°C:**
 ```
@@ -670,29 +429,24 @@ TEMP_RAW = (temperature_celsius × 18) - 512
 ## TODO
 
 - Scheduling of economy intervals and filter cycles in programs (decoding of i2c protocol complete)
-- Cleanup notifications fix
+- Find out whether a synced spa clock stops reminders resetting at midnight ([#13](https://github.com/zteifel/esphome-gecko/issues/13))
 
 
 ## Troubleshooting
 
-### Arduino Hangs After Receiving I2C
+### No messages from the spa
 
-- **Most common cause:** I2C buffer too small. The Wire library defaults to 32 bytes, but spa messages are up to 78 bytes. See [Flash the Arduino Nano](#quick-start) for patching instructions or use the precompiled binary.
-- Verify the patch was applied: after patching `twi.h`, the line should read `#define TWI_BUFFER_LENGTH 128`
-- Do NOT use `digitalRead()` on SDA/SCL pins
-- Do NOT use hardware watchdog
+- Check that SDA and SCL are not swapped, and that both sides of the isolator have power
+- Check the pull-ups on the ESP32 side
+- Press **Refresh Spa Status**, which asks the spa to repeat its handshake (not in listen-only mode)
 
-### ESP32 Not Receiving UART
+### "Could not send" in the log
 
-- Verify voltage divider output is >2.5V
-- Check common ground between Arduino and ESP32
-- Verify correct GPIO pins (GPIO5 TX, GPIO16 RX)
+- The spa did not acknowledge the message, or the bus was never idle. Each message is tried three times.
 
-### Spa Not Responding
+### "Ignored ... command" in the log
 
-- Ensure GO response sequence is sent within 60 seconds
-- Verify I2C address 0x17
-- Check I2C pull-up resistors
+- Commands are not sent until the spa has reported its version and status after a restart
 
 ---
 

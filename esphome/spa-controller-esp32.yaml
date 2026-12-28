@@ -1,0 +1,33 @@
+# Original ESP32
+substitutions:
+  device_name: spa-controller
+
+esphome:
+  name: ${device_name}
+  friendly_name: Spa Controller
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+packages:
+  common: !include spa-common.yaml
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+# Gecko Spa component, on the spa's I2C bus through an ISO1540 isolator
+gecko_spa:
+  id: spa
+  sda: GPIO21
+  scl: GPIO22
+  listen_only: true  # Never send anything to the spa. Set to false when status messages arrive as expected.
+  time_id: ha_time  # Used by the "Sync Spa Clock" button
+  clock_sync: false  # Set to true to correct the spa clock automatically when it is more than 2 minutes off
+
+sensor:
+  - platform: wifi_signal
+    name: "Spa WiFi Signal"
+    update_interval: 60s

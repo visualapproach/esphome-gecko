@@ -1,5 +1,6 @@
 #include "gecko_spa.h"
 #include "esphome/core/log.h"
+#include <cmath>
 #include <ctime>
 
 namespace esphome {
@@ -14,67 +15,68 @@ const uint8_t GeckoSpa::GO_MESSAGE[15] = {
 };
 
 void GeckoSpa::setup() {
-  ESP_LOGI(TAG, "GeckoSpa starting");
-  if (reset_pin_) {
-    reset_pin_->setup();
-    reset_pin_->digital_write(true);  // RST is active LOW, keep HIGH
+  // The spa only sends reminder dates when a reminder is reset, so keep the last raw entries
+  // in flash and decode them again on boot instead of showing "unknown" after a reboot.
+  notif_pref_ = global_preferences->make_preference<NotificationStore>(fnv1_hash("gecko_spa_notif_raw"));
+  NotificationStore stored{};
+  if (notif_pref_.load(&stored)) {
+    memcpy(notif_raw_, stored.entries, sizeof(notif_raw_));
+    ESP_LOGI(TAG, "Restoring reminder dates from flash");
+    decode_notification_entries(notif_raw_);
+  }
+  if (!link_.start(sda_pin_, scl_pin_)) {
+    ESP_LOGE(TAG, "Could not start the I2C link");
+    mark_failed();
   }
 }
 
+void GeckoSpa::dump_config() {
+  ESP_LOGCONFIG(TAG,
+                "Gecko Spa:\n"
+                "  SDA: GPIO%d\n"
+                "  SCL: GPIO%d\n"
+                "  Listen only: %s",
+                (int) sda_pin_, (int) scl_pin_, YESNO(listen_only_));
+}
+
 void GeckoSpa::loop() {
-  // Handle non-blocking reset pulse completion (100ms)
-  if (reset_in_progress_ && (millis() - reset_start_time_ > 100)) {
-    if (reset_pin_) {
-      reset_pin_->digital_write(true);  // Release reset (HIGH)
-    }
-    reset_in_progress_ = false;
-    ESP_LOGI(TAG, "Arduino reset complete");
+  GeckoFrame frame;
+  while (link_.receive(frame))
+    process_i2c_message(frame.data, frame.len);
+
+  uint32_t dropped = link_.take_dropped();
+  if (dropped != 0) {
+    ESP_LOGW(TAG, "Dropped %u received I2C messages", (unsigned) dropped);
+    msg_buffer_len_ = 0;  // Don't join the parts on either side of a gap
   }
 
-  // Read UART lines from Arduino proxy
-  while (available()) {
-    char c = read();
-    if (c == '\n' || c == '\r') {
-      if (uart_pos_ > 0) {
-        uart_buffer_[uart_pos_] = '\0';
-        process_proxy_message(uart_buffer_);
-        uart_pos_ = 0;
-      }
-    } else if (uart_pos_ < sizeof(uart_buffer_) - 1) {
-      uart_buffer_[uart_pos_++] = c;
-    }
+  if (clock_sync_pending_ && clock_sync_due_ != 0 && (int32_t) (millis() - clock_sync_due_) >= 0) {
+    clock_sync_pending_ = false;
+    clock_sync_due_ = 0;
+    send_clock_now_();
   }
 
-  // Check connection timeout (1 minute without I2C traffic)
-  if (millis() - last_i2c_time_ > 60000) {
+  // After 1 minute without I2C traffic, restart the I2C driver once a minute
+  if (millis() - last_i2c_time_ > 60000 && millis() - last_restart_time_ > 60000) {
     if (connected_) {
       connected_ = false;
       if (connected_sensor_)
         connected_sensor_->publish_state(false);
       ESP_LOGW(TAG, "Spa connection lost (timeout)");
-      reset_retry_count_ = 0;
-      reset_arduino();
-    } else if (!reset_in_progress_) {
-      // Not connected and not mid-reset: retry with backoff
-      // Retry intervals: 30s, 60s, 120s, then every 120s (max 5 retries before giving up)
-      uint32_t backoff = 30000UL * (1 << min(reset_retry_count_, (uint8_t)2));
-      if (reset_retry_count_ < 5 && (millis() - reset_start_time_ > backoff)) {
-        ESP_LOGW(TAG, "Arduino recovery retry %d/%d (backoff %ds)",
-                 reset_retry_count_ + 1, 5, backoff / 1000);
-        reset_arduino();
-      }
     }
+    restart_i2c();
   }
 
   // Send GO keep-alive every 23 seconds (triggers handshake sequence)
-  if (millis() - last_go_send_time_ > 23000) {
+  if (!listen_only_ && millis() - last_go_send_time_ > 23000) {
     last_go_send_time_ = millis();
-    send_i2c_message(GO_MESSAGE, 15);
-    ESP_LOGD(TAG, "Sent GO keep-alive");
+    request_status();
   }
 }
 
 void GeckoSpa::send_light_command(bool on) {
+  if (!ready_for_command_("light"))
+    return;
   uint8_t cmd[20] = {
       0x17, 0x0A, 0x00, 0x00, 0x00, 0x17, 0x09, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x06, 0x46, config_version_, status_version_,
@@ -85,6 +87,8 @@ void GeckoSpa::send_light_command(bool on) {
 }
 
 void GeckoSpa::send_circ_command(bool on) {
+  if (!ready_for_command_("circulation"))
+    return;
   uint8_t cmd[20] = {
       0x17, 0x0A, 0x00, 0x00, 0x00, 0x17, 0x09, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x06, 0x46, config_version_, status_version_,
@@ -95,6 +99,8 @@ void GeckoSpa::send_circ_command(bool on) {
 }
 
 void GeckoSpa::send_pump1_command(uint8_t state) {
+  if (!ready_for_command_("pump 1"))
+    return;
   // P1 function ID: 0x03
   // State: 0=OFF, 2=ON/HIGH (P1 uses 0x02 for ON, not 0x01)
   uint8_t state_val = (user_demand_state_ & 0xFC) | ((state == 0) ? 0x00 : 0x02);
@@ -109,6 +115,8 @@ void GeckoSpa::send_pump1_command(uint8_t state) {
 }
 
 void GeckoSpa::send_pump2_command(uint8_t state) {
+  if (!ready_for_command_("pump 2"))
+    return;
   // P2 function ID: 0x03
   // State: 0=OFF, 8=ON/HIGH (P2 uses 0x08 for ON, not 0x01)
   uint8_t state_val = (user_demand_state_ & 0xF3) | ((state == 0) ? 0x00 : 0x08);
@@ -123,6 +131,8 @@ void GeckoSpa::send_pump2_command(uint8_t state) {
 }
 
 void GeckoSpa::send_pump3_command(uint8_t state) {
+  if (!ready_for_command_("pump 3"))
+    return;
   // P3 function ID: 0x03
   // State: 0=OFF, 32=ON/HIGH (P3 uses 0x20 for ON, not 0x01)
   uint8_t state_val = (user_demand_state_ & 0xCF) | ((state == 0) ? 0x00 : 0x20);
@@ -137,6 +147,8 @@ void GeckoSpa::send_pump3_command(uint8_t state) {
 }
 
 void GeckoSpa::send_pump4_command(uint8_t state) {
+  if (!ready_for_command_("pump 4"))
+    return;
   // P4 function ID: 0x03
   // State: 0=OFF, 128=ON/HIGH (P4 uses 0x80 for ON, not 0x01)
   uint8_t state_val = (user_demand_state_ & 0x3F) | ((state == 0) ? 0x00 : 0x80);
@@ -166,35 +178,37 @@ void GeckoSpa::send_program_command(uint8_t prog) {
 void GeckoSpa::send_temperature_command(float temp_c) {
   if (temp_c < 26.0 || temp_c > 40.0)
     return;
-  uint8_t temp_raw = (uint8_t)((temp_c * 18.0) - 512.0);
+  if (!ready_for_command_("temperature"))
+    return;
+  // Setpoint is a big-endian 16-bit value in 1/18 °C units (same as status temps)
+  uint16_t temp_raw = (uint16_t) lroundf(temp_c * 18.0f);
   uint8_t cmd[21] = {
       0x17, 0x0A, 0x00, 0x00, 0x00, 0x17, 0x09, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x07, 0x46, config_version_, status_version_,
-      0x00, 0x01, 0x02, temp_raw, 0x00};
+      0x00, 0x01, (uint8_t) (temp_raw >> 8), (uint8_t) (temp_raw & 0xFF), 0x00};
   cmd[20] = calc_checksum(cmd, 21);
   send_i2c_message(cmd, 21);
-  ESP_LOGI(TAG, "Sent temperature %.1f command (raw=%02X)", temp_c, temp_raw);
+  ESP_LOGI(TAG, "Sent temperature %.1f command (raw=%04X)", temp_c, temp_raw);
 }
 
 void GeckoSpa::request_status() {
-  write_str("PING\n");
+  // GO makes the spa repeat the handshake and send its status
+  send_i2c_message(GO_MESSAGE, 15);
+  ESP_LOGD(TAG, "Sent GO");
 }
 
-void GeckoSpa::reset_arduino() {
-  if (!reset_pin_) {
-    ESP_LOGW(TAG, "Reset pin not configured");
-    return;
-  }
-  if (reset_in_progress_) {
-    ESP_LOGD(TAG, "Reset already in progress");
-    return;
-  }
-  ESP_LOGI(TAG, "Resetting Arduino (attempt %d)", reset_retry_count_ + 1);
-  arduino_ready_ = false;
-  reset_pin_->digital_write(false);  // Pull LOW to reset
-  reset_start_time_ = millis();
-  reset_in_progress_ = true;
-  reset_retry_count_++;
+void GeckoSpa::restart_i2c() {
+  last_restart_time_ = millis();
+  link_.restart();
+}
+
+bool GeckoSpa::ready_for_command_(const char *name) {
+  // These commands carry the spa's config and status versions, and the pump command also carries
+  // the state of the other pumps. None of that is known until the spa has reported it.
+  if (config_version_ != 0 && status_version_ != 0 && first_status_received_)
+    return true;
+  ESP_LOGW(TAG, "Ignored %s command: the spa has not reported its version and status yet", name);
+  return false;
 }
 
 uint8_t GeckoSpa::calc_checksum(const uint8_t *data, uint8_t len) {
@@ -206,59 +220,93 @@ uint8_t GeckoSpa::calc_checksum(const uint8_t *data, uint8_t len) {
 }
 
 void GeckoSpa::send_i2c_message(const uint8_t *data, uint8_t len) {
-  write_str("TX:");
-  for (uint8_t i = 0; i < len; i++) {
-    char hex[3];
-    sprintf(hex, "%02X", data[i]);
-    write_str(hex);
+  if (listen_only_) {
+    ESP_LOGW(TAG, "Listen only: did not send %d-byte message", len);
+    return;
   }
-  write_str("\n");
+  if (!link_.send(data, len))
+    ESP_LOGW(TAG, "Send queue full, dropped %d-byte message", len);
 }
 
-uint8_t GeckoSpa::hex_to_byte(char high, char low) {
-  auto nibble = [](char c) -> uint8_t {
-    if (c >= '0' && c <= '9')
-      return c - '0';
-    if (c >= 'A' && c <= 'F')
-      return c - 'A' + 10;
-    if (c >= 'a' && c <= 'f')
-      return c - 'a' + 10;
-    return 0;
-  };
-  return (nibble(high) << 4) | nibble(low);
+void GeckoSpa::sync_clock() {
+#ifdef USE_TIME
+  if (time_ == nullptr) {
+    ESP_LOGW(TAG, "Clock sync needs time_id");
+    return;
+  }
+  send_clock_now_();
+#else
+  ESP_LOGW(TAG, "Clock sync needs a time component (time_id)");
+#endif
 }
 
-void GeckoSpa::process_proxy_message(const char *msg) {
-  ESP_LOGD(TAG, "Proxy: %s", msg);
-
-  // RX:<len>:<hex>
-  if (strncmp(msg, "RX:", 3) == 0) {
-    const char *p = msg + 3;
-    int len = atoi(p);
-
-    // Find the colon after length
-    while (*p && *p != ':')
-      p++;
-    if (*p == ':')
-      p++;
-
-    // Decode hex to bytes
-    uint8_t data[128];
-    for (int i = 0; i < len && i < 128; i++) {
-      data[i] = hex_to_byte(p[i * 2], p[i * 2 + 1]);
-    }
-
-    process_i2c_message(data, len);
-  } else if (strcmp(msg, "READY") == 0) {
-    ESP_LOGI(TAG, "Arduino proxy ready");
-    arduino_ready_ = true;
-  } else if (strcmp(msg, "I2C_PROXY:V1") == 0) {
-    ESP_LOGI(TAG, "Arduino proxy version 1");
-  } else if (strcmp(msg, "TX:OK") == 0) {
-    ESP_LOGD(TAG, "I2C TX acknowledged");
-  } else if (strcmp(msg, "PONG") == 0) {
-    ESP_LOGD(TAG, "Proxy ping OK");
+void GeckoSpa::send_clock_now_() {
+#ifdef USE_TIME
+  if (listen_only_) {
+    ESP_LOGW(TAG, "Clock sync skipped: listen only");
+    return;
   }
+  ESPTime now = time_->now();
+  if (!now.is_valid()) {
+    ESP_LOGW(TAG, "Clock sync skipped: local time not valid yet");
+    return;
+  }
+  // Same layout as the spa's own clock message:
+  // [14]=Year (from 2000) [15]=Month [16]=Day [17]=DayOfWeek (0=Sun) [18]=Hour [19]=Min [20]=Sec
+  uint8_t cmd[22] = {
+      0x17, 0x0A, 0x00, 0x00, 0x00, 0x17, 0x09, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x08, 0x4B,
+      (uint8_t) (now.year - 2000), now.month, now.day_of_month,
+      (uint8_t) (now.day_of_week - 1),  // ESPTime: Sunday=1
+      now.hour, now.minute, now.second, 0x00};
+  cmd[21] = calc_checksum(cmd, 22);
+  send_i2c_message(cmd, 22);
+  last_clock_sync_ = millis();
+  ESP_LOGI(TAG, "Sent spa clock: %04d-%02d-%02d %02d:%02d:%02d (weekday %d)", now.year, now.month,
+           now.day_of_month, now.hour, now.minute, now.second, cmd[17]);
+#endif
+}
+
+void GeckoSpa::check_clock_drift_(bool date_valid, uint8_t year, uint8_t month, uint8_t day, uint8_t hour,
+                                  uint8_t minute, uint8_t second) {
+#ifdef USE_TIME
+  if (time_ == nullptr || clock_sync_pending_)
+    return;
+  ESPTime now = time_->now();
+  if (!now.is_valid())
+    return;
+  // Compare as naive local times (both clocks are local time)
+  struct tm spa_tm = {};
+  spa_tm.tm_year = date_valid ? 100 + year : now.year - 1900;
+  spa_tm.tm_mon = date_valid ? month - 1 : now.month - 1;
+  spa_tm.tm_mday = date_valid ? day : now.day_of_month;
+  spa_tm.tm_hour = hour;
+  spa_tm.tm_min = minute;
+  spa_tm.tm_sec = second;
+  struct tm local_tm = {};
+  local_tm.tm_year = now.year - 1900;
+  local_tm.tm_mon = now.month - 1;
+  local_tm.tm_mday = now.day_of_month;
+  local_tm.tm_hour = now.hour;
+  local_tm.tm_min = now.minute;
+  local_tm.tm_sec = now.second;
+  long drift = (long) difftime(mktime(&spa_tm), mktime(&local_tm));
+  if (!date_valid) {
+    // Time of day only: take the shortest way around midnight
+    drift %= 86400;
+    if (drift > 43200)
+      drift -= 86400;
+    if (drift < -43200)
+      drift += 86400;
+  }
+  ESP_LOGD(TAG, "Spa clock drift: %lds", drift);
+  if (!clock_sync_ || listen_only_ || labs(drift) <= CLOCK_SYNC_THRESHOLD_S)
+    return;
+  if (last_clock_sync_ != 0 && millis() - last_clock_sync_ < CLOCK_SYNC_MIN_INTERVAL_MS)
+    return;
+  ESP_LOGI(TAG, "Spa clock is off by %lds, syncing", drift);
+  clock_sync_pending_ = true;
+#endif
 }
 
 void GeckoSpa::process_i2c_message(const uint8_t *data, uint8_t len) {
@@ -266,7 +314,6 @@ void GeckoSpa::process_i2c_message(const uint8_t *data, uint8_t len) {
   last_i2c_time_ = millis();
   if (!connected_) {
     connected_ = true;
-    reset_retry_count_ = 0;
     if (connected_sensor_)
       connected_sensor_->publish_state(true);
     ESP_LOGI(TAG, "Spa connected (I2C traffic detected)");
@@ -348,30 +395,48 @@ void GeckoSpa::process_i2c_message(const uint8_t *data, uint8_t len) {
     return;
   }
 
-  // 22-byte clock message - parse time and send acknowledgment
+  // 22-byte clock message - parse date/time and send acknowledgment
   if (len == 22 && data[13] == 0x4B) {  // 0x4B = 'K'
-    // Time format: [15]=Day [16]=Month [17]=DayOfWeek [18]=Hour [19]=Min [20]=Sec
-    uint8_t day = data[15];
-    uint8_t month = data[16];
+    // [14]=Year (from 2000) [15]=Month [16]=Day [17]=DayOfWeek (0=Sun) [18]=Hour [19]=Min [20]=Sec
+    // Same Y-M-D order as the reminder dates. Some packs send 0xFF for the date bytes.
+    uint8_t year = data[14];
+    uint8_t month = data[15];
+    uint8_t day = data[16];
     uint8_t hour = data[18];
     uint8_t minute = data[19];
     uint8_t second = data[20];
+    bool date_valid = year <= 99 && month >= 1 && month <= 12 && day >= 1 && day <= 31;
 
-    ESP_LOGD(TAG, "Spa clock: %02d/%02d %02d:%02d:%02d", day, month, hour, minute, second);
-
-    if (spa_time_sensor_) {
-      char time_str[20];
-      snprintf(time_str, sizeof(time_str), "%02d/%02d %02d:%02d:%02d", day, month, hour, minute, second);
-      spa_time_sensor_->publish_state(time_str);
+    char time_str[24];
+    if (date_valid) {
+      snprintf(time_str, sizeof(time_str), "%04d-%02d-%02d %02d:%02d:%02d", 2000 + year, month, day,
+               hour, minute, second);
+    } else {
+      snprintf(time_str, sizeof(time_str), "%02d:%02d:%02d", hour, minute, second);
     }
+    ESP_LOGD(TAG, "Spa clock: %s (raw date %02X %02X %02X, weekday %d)", time_str, year, month, day, data[17]);
+
+    if (spa_time_sensor_)
+      spa_time_sensor_->publish_state(time_str);
 
     send_i2c_message(ACK_MESSAGE, 15);
+    check_clock_drift_(date_valid, year, month, day, hour, minute, second);
     return;
   }
 
   // 15-byte "LO" message - handshake complete
   if (len == 15 && data[13] == 0x4C && data[14] == 0x4F) {
     ESP_LOGI(TAG, "Received LO message - handshake complete");
+    // A clock command sent right after the handshake is acknowledged but ignored (the spa is
+    // busy sending status then); one sent ~10 s later takes effect. Schedule it for then.
+    if (clock_sync_pending_)
+      clock_sync_due_ = millis() + CLOCK_SYNC_DELAY_MS;
+    return;
+  }
+
+  // 15-byte reply from 0x0B, sent right after a clock command (00 03 even when it takes effect)
+  if (len == 15 && data[6] == 0x0B) {
+    ESP_LOGD(TAG, "Clock command reply: %02X %02X", data[13], data[14]);
     return;
   }
 
@@ -499,15 +564,16 @@ void GeckoSpa::process_i2c_message(const uint8_t *data, uint8_t len) {
                customer_id, num_zones,
                silent_mode < 5 ? silent_str[silent_mode] : "?");
 
-      // Reuse the status parser on the status portion, if we know what the length of the
-      // status message should be.
-      if (status_msg_len_ != 0) {
-        // Status portion is the very end of the message
-        int STATUS_OFFSET = msg_buffer_len_ - status_msg_len_;
-        // Check for some expected byte markers
-        if ((msg_buffer_[STATUS_OFFSET - 1] == 0x3B) &&
-            (msg_buffer_[STATUS_OFFSET + 1] == 0)) {
-          parse_status_message(&msg_buffer_[STATUS_OFFSET]);
+      // The status block is the tail of this message. When the spa is idle it may only send
+      // these combined messages, so don't wait for a standalone status to learn the length:
+      // fall back to the inYT layout (228 config + 162 status bytes) until one arrives.
+      uint16_t tail_len = status_msg_len_ != 0 ? status_msg_len_ : DEFAULT_EMBEDDED_STATUS_LEN;
+      if (msg_buffer_len_ > tail_len) {
+        const uint8_t *status = &msg_buffer_[msg_buffer_len_ - tail_len];
+        if (is_plausible_status(status, tail_len)) {
+          parse_status_message(status);
+        } else {
+          ESP_LOGD(TAG, "Embedded status (%d bytes) rejected: [1]=%02X", tail_len, status[1]);
         }
       }
     }
@@ -526,6 +592,16 @@ void GeckoSpa::process_i2c_message(const uint8_t *data, uint8_t len) {
     }
     ESP_LOGI(TAG, "Short msg (%d bytes): %s", len, hex_str);
   }
+}
+
+bool GeckoSpa::is_plausible_status(const uint8_t *data, uint16_t len) {
+  // Validate alignment with the setpoint rather than a single marker byte, which differs
+  // between packs. The setpoint must decode to a sane temperature (8-42 C).
+  uint16_t pos = log_offsets_->realSetPointG - 254;
+  if (len < MIN_STATUS_MSG_LEN || pos + 1 >= len || data[1] != 0x00)
+    return false;
+  uint16_t setpoint_raw = (data[pos] << 8) | data[pos + 1];
+  return setpoint_raw >= 8 * 18 && setpoint_raw <= 42 * 18;
 }
 
 void GeckoSpa::parse_status_message(const uint8_t *data) {
@@ -777,30 +853,28 @@ void GeckoSpa::update_climate_state() {
   climate_->publish_state();
 }
 
-int GeckoSpa::days_since_2000(int day, int month, int year) {
-  // Calculate days since Jan 1, 2000
-  struct tm tm = {};
-  tm.tm_year = 100 + year;  // years since 1900, so 2000 = 100
-  tm.tm_mon = month - 1;    // 0-based month
-  tm.tm_mday = day;
-  time_t target = mktime(&tm);
-
-  struct tm epoch = {};
-  epoch.tm_year = 100;  // 2000
-  epoch.tm_mon = 0;     // January
-  epoch.tm_mday = 1;
-  time_t base = mktime(&epoch);
-
-  return (int)((target - base) / 86400);
+void GeckoSpa::parse_notification_message(const uint8_t *data) {
+  // Notification entries start at byte 16. Persist the raw bytes when they change.
+  const uint8_t *entries = data + 16;
+  if (memcmp(entries, notif_raw_, sizeof(notif_raw_)) != 0) {
+    memcpy(notif_raw_, entries, sizeof(notif_raw_));
+    NotificationStore stored{};
+    memcpy(stored.entries, notif_raw_, sizeof(stored.entries));
+    notif_pref_.save(&stored);
+  }
+  decode_notification_entries(notif_raw_);
 }
 
-void GeckoSpa::parse_notification_message(const uint8_t *data) {
-  // Notification entries start at byte 16, each entry is 6 bytes:
-  // [ID] [DD] [MM] [YY] [INTERVAL_LO] [INTERVAL_HI]
+void GeckoSpa::decode_notification_entries(const uint8_t *entries) {
+  // 4 entries of 6 bytes: [ID] [YY] [MM] [DD] [INTERVAL_LO] [INTERVAL_HI]
+  // (date order configurable, Y-M-D default)
   // ID: 0x01=Rinse Filter, 0x02=Clean Filter, 0x03=Change Water, 0x04=Spa Checkup
   for (int i = 0; i < 4; i++) {
-    int offset = 16 + (i * 6);
+    const uint8_t *data = entries;
+    int offset = i * 6;
     uint8_t id = data[offset];
+    if (id < 1 || id > 4)
+      continue;
     uint8_t reset_day, reset_month, reset_year;
     if (notif_date_format_ == NotifDateFormat::D_M_Y) {
       reset_day = data[offset + 1];
@@ -813,8 +887,12 @@ void GeckoSpa::parse_notification_message(const uint8_t *data) {
     }
     uint16_t interval = data[offset + 4] | (data[offset + 5] << 8);
 
-    if (id == 0 || interval == 0)
+    if (interval == 0 || reset_year > 99 || reset_month < 1 || reset_month > 12 || reset_day < 1 ||
+        reset_day > 31) {
+      ESP_LOGW(TAG, "Notification %d: invalid reset date (raw %02X %02X %02X), interval=%d", id,
+               data[offset + 1], data[offset + 2], data[offset + 3], interval);
       continue;
+    }
 
     // Calculate due date: reset_date + interval days
     struct tm reset_tm = {};
@@ -828,8 +906,8 @@ void GeckoSpa::parse_notification_message(const uint8_t *data) {
     snprintf(date_str, sizeof(date_str), "%04d-%02d-%02d",
              1900 + reset_tm.tm_year, reset_tm.tm_mon + 1, reset_tm.tm_mday);
 
-    ESP_LOGI(TAG, "Notification %d: reset=%02d/%02d/%02d interval=%d due=%s",
-             id, reset_day, reset_month, reset_year, interval, date_str);
+    ESP_LOGI(TAG, "Notification %d: reset=20%02d-%02d-%02d interval=%d due=%s",
+             id, reset_year, reset_month, reset_day, interval, date_str);
 
     text_sensor::TextSensor *sensor = nullptr;
     switch (id) {
@@ -870,9 +948,8 @@ void GeckoSpaClimate::setup() {
 
 climate::ClimateTraits GeckoSpaClimate::traits() {
   auto traits = climate::ClimateTraits();
-  traits.set_supports_current_temperature(true);
+  traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE | climate::CLIMATE_SUPPORTS_ACTION);
   traits.set_supported_modes({climate::CLIMATE_MODE_HEAT, climate::CLIMATE_MODE_COOL});
-  traits.set_supports_action(true);
   traits.set_visual_min_temperature(26.0);
   traits.set_visual_max_temperature(40.0);
   traits.set_visual_temperature_step(0.5);
