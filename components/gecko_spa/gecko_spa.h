@@ -3,16 +3,14 @@
 #include <cstdint>
 #include <string>
 #include "esphome/core/component.h"
-#include "esphome/core/gpio.h"
 #include "esphome/core/preferences.h"
-#include "esphome/components/uart/uart.h"
-#include "esphome/components/i2c/i2c.h"
 #include "esphome/components/climate/climate.h"
 #include "esphome/components/switch/switch.h"
 #include "esphome/components/select/select.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/sensor/sensor.h"
+#include "gecko_i2c.h"
 
 namespace esphome {
 namespace gecko_spa {
@@ -70,10 +68,11 @@ enum class NotifDateFormat : uint8_t {
   D_M_Y = 1
 };
 
-class GeckoSpa : public Component, public uart::UARTDevice {
+class GeckoSpa : public Component {
  public:
   void setup() override;
   void loop() override;
+  void dump_config() override;
   float get_setup_priority() const override { return setup_priority::DATA; }
 
   // Entity setters - switches (controllable)
@@ -106,7 +105,11 @@ class GeckoSpa : public Component, public uart::UARTDevice {
   void set_lock_mode_sensor(text_sensor::TextSensor *s) { lock_mode_sensor_ = s; }
   void set_pack_type_sensor(text_sensor::TextSensor *s) { pack_type_sensor_ = s; }
   void set_pump_timer_sensor(sensor::Sensor *s) { pump_timer_sensor_ = s; }
-  void set_reset_pin(GPIOPin *pin) { reset_pin_ = pin; }
+  void set_i2c_pins(int sda, int scl) {
+    sda_pin_ = static_cast<gpio_num_t>(sda);
+    scl_pin_ = static_cast<gpio_num_t>(scl);
+  }
+  void set_listen_only(bool listen_only) { listen_only_ = listen_only; }
   void set_notif_date_format(NotifDateFormat format) { notif_date_format_ = format; }
 
   // Command methods
@@ -119,7 +122,7 @@ class GeckoSpa : public Component, public uart::UARTDevice {
   void send_program_command(uint8_t prog);
   void send_temperature_command(float temp_c);
   void request_status();
-  void reset_arduino();
+  void restart_i2c();
 
   // State getters
   bool get_light_state() { return light_state_; }
@@ -158,7 +161,10 @@ class GeckoSpa : public Component, public uart::UARTDevice {
   text_sensor::TextSensor *lock_mode_sensor_{nullptr};
   text_sensor::TextSensor *pack_type_sensor_{nullptr};
   sensor::Sensor *pump_timer_sensor_{nullptr};
-  GPIOPin *reset_pin_{nullptr};
+  GeckoI2CLink link_;
+  gpio_num_t sda_pin_{GPIO_NUM_NC};
+  gpio_num_t scl_pin_{GPIO_NUM_NC};
+  bool listen_only_{false};
   NotifDateFormat notif_date_format_{NotifDateFormat::D_M_Y};
 
   // State
@@ -183,20 +189,13 @@ class GeckoSpa : public Component, public uart::UARTDevice {
   float actual_temp_{0};
   uint32_t last_i2c_time_{0};
   uint32_t last_go_send_time_{0};
-  uint32_t reset_start_time_{0};
-  bool reset_in_progress_{false};
-  uint8_t reset_retry_count_{0};        // Number of consecutive resets without recovery
-  bool arduino_ready_{false};           // True after Arduino sends READY
+  uint32_t last_restart_time_{0};
   char notification_date_[4][12]{ "", "", "", ""};
 
   // Version tracking (parsed from handshake XML filenames)
   uint8_t config_version_{0};   // e.g., 82 from inYT_C82.xml
   uint8_t status_version_{0};   // e.g., 81 from inYT_S81.xml
   const GeckoLogOffsets *log_offsets_{&GECKO_LOG_OFFSETS_V51};  // Default to v51+
-
-  // UART buffer
-  char uart_buffer_[512];
-  uint16_t uart_pos_{0};
 
   // Multi-part message buffer (byte[10]=0x01 means more coming, 0x00 means last)
   uint8_t msg_buffer_[512];
@@ -212,8 +211,7 @@ class GeckoSpa : public Component, public uart::UARTDevice {
 
   uint8_t calc_checksum(const uint8_t *data, uint8_t len);
   void send_i2c_message(const uint8_t *data, uint8_t len);
-  uint8_t hex_to_byte(char high, char low);
-  void process_proxy_message(const char *msg);
+  bool ready_for_command_(const char *name);
   void process_i2c_message(const uint8_t *data, uint8_t len);
   void parse_status_message(const uint8_t *data);
   void parse_notification_message(const uint8_t *data);

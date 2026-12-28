@@ -1,20 +1,17 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import pins
-from esphome.components import uart
-from esphome.components import i2c
-from esphome.const import CONF_ID
+from esphome.components.esp32 import include_builtin_idf_component
+from esphome.const import CONF_ID, CONF_SCL, CONF_SDA
 
-DEPENDENCIES = ["uart", "i2c"]
-AUTO_LOAD = ["climate", "switch", "select", "binary_sensor", "text_sensor"]
+DEPENDENCIES = ["esp32"]
+AUTO_LOAD = ["climate", "switch", "select", "binary_sensor", "text_sensor", "sensor"]
 
-CONF_UART_ID = "uart_id"
-CONF_RESET_PIN = "reset_pin"
+CONF_LISTEN_ONLY = "listen_only"
 CONF_NOTIF_DATE_FORMAT = "notif_date_format"
-CONF_I2C_ID = "i2c_id"
 
 gecko_spa_ns = cg.esphome_ns.namespace("gecko_spa")
-GeckoSpa = gecko_spa_ns.class_("GeckoSpa", cg.Component, uart.UARTDevice)
+GeckoSpa = gecko_spa_ns.class_("GeckoSpa", cg.Component)
 
 NotifDateFormat = gecko_spa_ns.enum("NotifDateFormat", is_class=True)
 NOTIF_DATE_FORMATS = {
@@ -25,27 +22,20 @@ NOTIF_DATE_FORMATS = {
 CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(GeckoSpa),
-        cv.GenerateID(CONF_UART_ID): cv.use_id(uart.UARTComponent),
-        cv.GenerateID(CONF_I2C_ID): cv.use_id(i2c.I2CComponent),
-        cv.Optional(CONF_RESET_PIN): pins.gpio_output_pin_schema,
+        cv.Required(CONF_SDA): pins.internal_gpio_output_pin_number,
+        cv.Required(CONF_SCL): pins.internal_gpio_output_pin_number,
+        cv.Optional(CONF_LISTEN_ONLY, default=False): cv.boolean,
         cv.Optional(CONF_NOTIF_DATE_FORMAT, default="D-M-Y"): cv.enum(NOTIF_DATE_FORMATS, upper=True),
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
 
 async def to_code(config):
+    include_builtin_idf_component("esp_driver_i2c")
+
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
 
-    uart_component = await cg.get_variable(config[CONF_UART_ID])
-    cg.add(var.set_uart_parent(uart_component))
-
-    i2c_component = await cg.get_variable(config[CONF_I2C_ID])
-    cg.add(var.set_i2c_parent(i2c_component))
-
-    if CONF_RESET_PIN in config:
-        pin = await cg.gpio_pin_expression(config[CONF_RESET_PIN])
-        cg.add(var.set_reset_pin(pin))
-
-    if CONF_NOTIF_DATE_FORMAT in config:
-        cg.add(var.set_notif_date_format(config[CONF_NOTIF_DATE_FORMAT]))
+    cg.add(var.set_i2c_pins(config[CONF_SDA], config[CONF_SCL]))
+    cg.add(var.set_listen_only(config[CONF_LISTEN_ONLY]))
+    cg.add(var.set_notif_date_format(config[CONF_NOTIF_DATE_FORMAT]))

@@ -14,67 +14,53 @@ const uint8_t GeckoSpa::GO_MESSAGE[15] = {
 };
 
 void GeckoSpa::setup() {
-  ESP_LOGI(TAG, "GeckoSpa starting");
-  if (reset_pin_) {
-    reset_pin_->setup();
-    reset_pin_->digital_write(true);  // RST is active LOW, keep HIGH
+  if (!link_.start(sda_pin_, scl_pin_)) {
+    ESP_LOGE(TAG, "Could not start the I2C link");
+    mark_failed();
   }
 }
 
+void GeckoSpa::dump_config() {
+  ESP_LOGCONFIG(TAG,
+                "Gecko Spa:\n"
+                "  SDA: GPIO%d\n"
+                "  SCL: GPIO%d\n"
+                "  Listen only: %s",
+                (int) sda_pin_, (int) scl_pin_, YESNO(listen_only_));
+}
+
 void GeckoSpa::loop() {
-  // Handle non-blocking reset pulse completion (100ms)
-  if (reset_in_progress_ && (millis() - reset_start_time_ > 100)) {
-    if (reset_pin_) {
-      reset_pin_->digital_write(true);  // Release reset (HIGH)
-    }
-    reset_in_progress_ = false;
-    ESP_LOGI(TAG, "Arduino reset complete");
+  GeckoFrame frame;
+  while (link_.receive(frame))
+    process_i2c_message(frame.data, frame.len);
+
+  uint32_t dropped = link_.take_dropped();
+  if (dropped != 0) {
+    ESP_LOGW(TAG, "Dropped %u received I2C messages", (unsigned) dropped);
+    msg_buffer_len_ = 0;  // Don't join the parts on either side of a gap
   }
 
-  // Read UART lines from Arduino proxy
-  while (available()) {
-    char c = read();
-    if (c == '\n' || c == '\r') {
-      if (uart_pos_ > 0) {
-        uart_buffer_[uart_pos_] = '\0';
-        process_proxy_message(uart_buffer_);
-        uart_pos_ = 0;
-      }
-    } else if (uart_pos_ < sizeof(uart_buffer_) - 1) {
-      uart_buffer_[uart_pos_++] = c;
-    }
-  }
-
-  // Check connection timeout (1 minute without I2C traffic)
-  if (millis() - last_i2c_time_ > 60000) {
+  // After 1 minute without I2C traffic, restart the I2C driver once a minute
+  if (millis() - last_i2c_time_ > 60000 && millis() - last_restart_time_ > 60000) {
     if (connected_) {
       connected_ = false;
       if (connected_sensor_)
         connected_sensor_->publish_state(false);
       ESP_LOGW(TAG, "Spa connection lost (timeout)");
-      reset_retry_count_ = 0;
-      reset_arduino();
-    } else if (!reset_in_progress_) {
-      // Not connected and not mid-reset: retry with backoff
-      // Retry intervals: 30s, 60s, 120s, then every 120s (max 5 retries before giving up)
-      uint32_t backoff = 30000UL * (1 << min(reset_retry_count_, (uint8_t)2));
-      if (reset_retry_count_ < 5 && (millis() - reset_start_time_ > backoff)) {
-        ESP_LOGW(TAG, "Arduino recovery retry %d/%d (backoff %ds)",
-                 reset_retry_count_ + 1, 5, backoff / 1000);
-        reset_arduino();
-      }
     }
+    restart_i2c();
   }
 
   // Send GO keep-alive every 23 seconds (triggers handshake sequence)
-  if (millis() - last_go_send_time_ > 23000) {
+  if (!listen_only_ && millis() - last_go_send_time_ > 23000) {
     last_go_send_time_ = millis();
-    send_i2c_message(GO_MESSAGE, 15);
-    ESP_LOGD(TAG, "Sent GO keep-alive");
+    request_status();
   }
 }
 
 void GeckoSpa::send_light_command(bool on) {
+  if (!ready_for_command_("light"))
+    return;
   uint8_t cmd[20] = {
       0x17, 0x0A, 0x00, 0x00, 0x00, 0x17, 0x09, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x06, 0x46, config_version_, status_version_,
@@ -85,6 +71,8 @@ void GeckoSpa::send_light_command(bool on) {
 }
 
 void GeckoSpa::send_circ_command(bool on) {
+  if (!ready_for_command_("circulation"))
+    return;
   uint8_t cmd[20] = {
       0x17, 0x0A, 0x00, 0x00, 0x00, 0x17, 0x09, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x06, 0x46, config_version_, status_version_,
@@ -95,6 +83,8 @@ void GeckoSpa::send_circ_command(bool on) {
 }
 
 void GeckoSpa::send_pump1_command(uint8_t state) {
+  if (!ready_for_command_("pump 1"))
+    return;
   // P1 function ID: 0x03
   // State: 0=OFF, 2=ON/HIGH (P1 uses 0x02 for ON, not 0x01)
   uint8_t state_val = (user_demand_state_ & 0xFC) | ((state == 0) ? 0x00 : 0x02);
@@ -109,6 +99,8 @@ void GeckoSpa::send_pump1_command(uint8_t state) {
 }
 
 void GeckoSpa::send_pump2_command(uint8_t state) {
+  if (!ready_for_command_("pump 2"))
+    return;
   // P2 function ID: 0x03
   // State: 0=OFF, 8=ON/HIGH (P2 uses 0x08 for ON, not 0x01)
   uint8_t state_val = (user_demand_state_ & 0xF3) | ((state == 0) ? 0x00 : 0x08);
@@ -123,6 +115,8 @@ void GeckoSpa::send_pump2_command(uint8_t state) {
 }
 
 void GeckoSpa::send_pump3_command(uint8_t state) {
+  if (!ready_for_command_("pump 3"))
+    return;
   // P3 function ID: 0x03
   // State: 0=OFF, 32=ON/HIGH (P3 uses 0x20 for ON, not 0x01)
   uint8_t state_val = (user_demand_state_ & 0xCF) | ((state == 0) ? 0x00 : 0x20);
@@ -137,6 +131,8 @@ void GeckoSpa::send_pump3_command(uint8_t state) {
 }
 
 void GeckoSpa::send_pump4_command(uint8_t state) {
+  if (!ready_for_command_("pump 4"))
+    return;
   // P4 function ID: 0x03
   // State: 0=OFF, 128=ON/HIGH (P4 uses 0x80 for ON, not 0x01)
   uint8_t state_val = (user_demand_state_ & 0x3F) | ((state == 0) ? 0x00 : 0x80);
@@ -166,6 +162,8 @@ void GeckoSpa::send_program_command(uint8_t prog) {
 void GeckoSpa::send_temperature_command(float temp_c) {
   if (temp_c < 26.0 || temp_c > 40.0)
     return;
+  if (!ready_for_command_("temperature"))
+    return;
   uint8_t temp_raw = (uint8_t)((temp_c * 18.0) - 512.0);
   uint8_t cmd[21] = {
       0x17, 0x0A, 0x00, 0x00, 0x00, 0x17, 0x09, 0x00,
@@ -177,24 +175,23 @@ void GeckoSpa::send_temperature_command(float temp_c) {
 }
 
 void GeckoSpa::request_status() {
-  write_str("PING\n");
+  // GO makes the spa repeat the handshake and send its status
+  send_i2c_message(GO_MESSAGE, 15);
+  ESP_LOGD(TAG, "Sent GO");
 }
 
-void GeckoSpa::reset_arduino() {
-  if (!reset_pin_) {
-    ESP_LOGW(TAG, "Reset pin not configured");
-    return;
-  }
-  if (reset_in_progress_) {
-    ESP_LOGD(TAG, "Reset already in progress");
-    return;
-  }
-  ESP_LOGI(TAG, "Resetting Arduino (attempt %d)", reset_retry_count_ + 1);
-  arduino_ready_ = false;
-  reset_pin_->digital_write(false);  // Pull LOW to reset
-  reset_start_time_ = millis();
-  reset_in_progress_ = true;
-  reset_retry_count_++;
+void GeckoSpa::restart_i2c() {
+  last_restart_time_ = millis();
+  link_.restart();
+}
+
+bool GeckoSpa::ready_for_command_(const char *name) {
+  // These commands carry the spa's config and status versions, and the pump command also carries
+  // the state of the other pumps. None of that is known until the spa has reported it.
+  if (config_version_ != 0 && status_version_ != 0 && first_status_received_)
+    return true;
+  ESP_LOGW(TAG, "Ignored %s command: the spa has not reported its version and status yet", name);
+  return false;
 }
 
 uint8_t GeckoSpa::calc_checksum(const uint8_t *data, uint8_t len) {
@@ -206,59 +203,12 @@ uint8_t GeckoSpa::calc_checksum(const uint8_t *data, uint8_t len) {
 }
 
 void GeckoSpa::send_i2c_message(const uint8_t *data, uint8_t len) {
-  write_str("TX:");
-  for (uint8_t i = 0; i < len; i++) {
-    char hex[3];
-    sprintf(hex, "%02X", data[i]);
-    write_str(hex);
+  if (listen_only_) {
+    ESP_LOGW(TAG, "Listen only: did not send %d-byte message", len);
+    return;
   }
-  write_str("\n");
-}
-
-uint8_t GeckoSpa::hex_to_byte(char high, char low) {
-  auto nibble = [](char c) -> uint8_t {
-    if (c >= '0' && c <= '9')
-      return c - '0';
-    if (c >= 'A' && c <= 'F')
-      return c - 'A' + 10;
-    if (c >= 'a' && c <= 'f')
-      return c - 'a' + 10;
-    return 0;
-  };
-  return (nibble(high) << 4) | nibble(low);
-}
-
-void GeckoSpa::process_proxy_message(const char *msg) {
-  ESP_LOGD(TAG, "Proxy: %s", msg);
-
-  // RX:<len>:<hex>
-  if (strncmp(msg, "RX:", 3) == 0) {
-    const char *p = msg + 3;
-    int len = atoi(p);
-
-    // Find the colon after length
-    while (*p && *p != ':')
-      p++;
-    if (*p == ':')
-      p++;
-
-    // Decode hex to bytes
-    uint8_t data[128];
-    for (int i = 0; i < len && i < 128; i++) {
-      data[i] = hex_to_byte(p[i * 2], p[i * 2 + 1]);
-    }
-
-    process_i2c_message(data, len);
-  } else if (strcmp(msg, "READY") == 0) {
-    ESP_LOGI(TAG, "Arduino proxy ready");
-    arduino_ready_ = true;
-  } else if (strcmp(msg, "I2C_PROXY:V1") == 0) {
-    ESP_LOGI(TAG, "Arduino proxy version 1");
-  } else if (strcmp(msg, "TX:OK") == 0) {
-    ESP_LOGD(TAG, "I2C TX acknowledged");
-  } else if (strcmp(msg, "PONG") == 0) {
-    ESP_LOGD(TAG, "Proxy ping OK");
-  }
+  if (!link_.send(data, len))
+    ESP_LOGW(TAG, "Send queue full, dropped %d-byte message", len);
 }
 
 void GeckoSpa::process_i2c_message(const uint8_t *data, uint8_t len) {
@@ -266,7 +216,6 @@ void GeckoSpa::process_i2c_message(const uint8_t *data, uint8_t len) {
   last_i2c_time_ = millis();
   if (!connected_) {
     connected_ = true;
-    reset_retry_count_ = 0;
     if (connected_sensor_)
       connected_sensor_->publish_state(true);
     ESP_LOGI(TAG, "Spa connected (I2C traffic detected)");
@@ -870,9 +819,8 @@ void GeckoSpaClimate::setup() {
 
 climate::ClimateTraits GeckoSpaClimate::traits() {
   auto traits = climate::ClimateTraits();
-  traits.set_supports_current_temperature(true);
+  traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE | climate::CLIMATE_SUPPORTS_ACTION);
   traits.set_supported_modes({climate::CLIMATE_MODE_HEAT, climate::CLIMATE_MODE_COOL});
-  traits.set_supports_action(true);
   traits.set_visual_min_temperature(26.0);
   traits.set_visual_max_temperature(40.0);
   traits.set_visual_temperature_step(0.5);

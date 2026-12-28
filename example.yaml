@@ -6,18 +6,17 @@ esphome:
   friendly_name: Spa Controller
 
 esp32:
-  board: featheresp32-s2
+  board: esp32-s3-devkitc-1
   framework:
-    type: arduino
+    type: esp-idf
 
 # Import Gecko Spa component from GitHub
 external_components:
-  - source: github://zteifel/esphome-gecko
+  - source: github://visualapproach/esphome-gecko
     components: [gecko_spa]
 
 logger:
   level: DEBUG
-  baud_rate: 0
 
 wifi:
   ssid: !secret wifi_ssid
@@ -31,18 +30,12 @@ ota:
   platform: esphome
   password: !secret ota_password
 
-# UART connection to Arduino I2C Proxy
-uart:
-  id: arduino_uart
-  tx_pin: GPIO5
-  rx_pin: GPIO16
-  baud_rate: 115200
-  rx_buffer_size: 512
-
-# Gecko Spa component
+# Gecko Spa component, on the spa's I2C bus through an ISO1540 isolator
 gecko_spa:
   id: spa
-  uart_id: arduino_uart
+  sda: GPIO8
+  scl: GPIO9
+  listen_only: true  # Set to false when status messages arrive as expected
 
 # Climate control
 climate:
@@ -60,8 +53,8 @@ switch:
 
   - platform: gecko_spa
     gecko_spa_id: spa
-    type: pump
-    name: "Spa Pump"
+    type: pump1
+    name: "Spa Pump 1"
     icon: "mdi:pump"
 
   - platform: gecko_spa
