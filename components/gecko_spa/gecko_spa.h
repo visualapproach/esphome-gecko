@@ -4,6 +4,7 @@
 #include <string>
 #include "esphome/core/component.h"
 #include "esphome/core/preferences.h"
+#include "esphome/core/helpers.h"
 #include "esphome/components/climate/climate.h"
 #include "esphome/components/switch/switch.h"
 #include "esphome/components/select/select.h"
@@ -11,6 +12,9 @@
 #include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/sensor/sensor.h"
 #include "gecko_i2c.h"
+#ifdef USE_TIME
+#include "esphome/components/time/real_time_clock.h"
+#endif
 
 namespace esphome {
 namespace gecko_spa {
@@ -68,6 +72,11 @@ enum class NotifDateFormat : uint8_t {
   D_M_Y = 1
 };
 
+// Last raw reminder entries from the spa (4 x 6 bytes), persisted to flash
+struct NotificationStore {
+  uint8_t entries[24];
+};
+
 class GeckoSpa : public Component {
  public:
   void setup() override;
@@ -123,6 +132,12 @@ class GeckoSpa : public Component {
   void send_temperature_command(float temp_c);
   void request_status();
   void restart_i2c();
+  // Set the spa clock from the time component
+  void sync_clock();
+#ifdef USE_TIME
+  void set_time(time::RealTimeClock *t) { time_ = t; }
+#endif
+  void set_clock_sync(bool enabled) { clock_sync_ = enabled; }
 
   // State getters
   bool get_light_state() { return light_state_; }
@@ -165,7 +180,23 @@ class GeckoSpa : public Component {
   gpio_num_t sda_pin_{GPIO_NUM_NC};
   gpio_num_t scl_pin_{GPIO_NUM_NC};
   bool listen_only_{false};
-  NotifDateFormat notif_date_format_{NotifDateFormat::D_M_Y};
+
+  // Spa clock sync
+#ifdef USE_TIME
+  time::RealTimeClock *time_{nullptr};
+#endif
+  bool clock_sync_{false};          // Automatically sync when the spa clock drifts
+  bool clock_sync_pending_{false};
+  uint32_t last_clock_sync_{0};
+  uint32_t clock_sync_due_{0};
+  static const uint32_t CLOCK_SYNC_DELAY_MS{10000};  // After the handshake, when the bus is quiet
+  static const long CLOCK_SYNC_THRESHOLD_S{120};
+  static const uint32_t CLOCK_SYNC_MIN_INTERVAL_MS{3600000};  // At most one automatic sync per hour
+  void send_clock_now_();
+  void check_clock_drift_(bool date_valid, uint8_t year, uint8_t month, uint8_t day, uint8_t hour,
+                          uint8_t minute, uint8_t second);
+
+  NotifDateFormat notif_date_format_{NotifDateFormat::Y_M_D};
 
   // State
   bool light_state_{false};
@@ -191,6 +222,8 @@ class GeckoSpa : public Component {
   uint32_t last_go_send_time_{0};
   uint32_t last_restart_time_{0};
   char notification_date_[4][12]{ "", "", "", ""};
+  uint8_t notif_raw_[24]{};
+  ESPPreferenceObject notif_pref_;
 
   // Version tracking (parsed from handshake XML filenames)
   uint8_t config_version_{0};   // e.g., 82 from inYT_C82.xml
@@ -208,14 +241,17 @@ class GeckoSpa : public Component {
   // Currently we don't parse beyond offset 112, so a min length of 120 is safe.
   uint16_t status_msg_len_{0};
   static const uint16_t MIN_STATUS_MSG_LEN{120};
+  // Status tail length in combined config+status messages, used until a standalone status is seen
+  static const uint16_t DEFAULT_EMBEDDED_STATUS_LEN{162};
 
   uint8_t calc_checksum(const uint8_t *data, uint8_t len);
   void send_i2c_message(const uint8_t *data, uint8_t len);
   bool ready_for_command_(const char *name);
   void process_i2c_message(const uint8_t *data, uint8_t len);
+  bool is_plausible_status(const uint8_t *data, uint16_t len);
   void parse_status_message(const uint8_t *data);
   void parse_notification_message(const uint8_t *data);
-  int days_since_2000(int day, int month, int year);
+  void decode_notification_entries(const uint8_t *entries);
   void update_climate_state();
 };
 

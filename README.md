@@ -69,7 +69,32 @@ The spa and the ESP32 take turns being master on the bus, and both use address 0
 |--------|---------|-------------|
 | `sda`, `scl` | required | I2C pins |
 | `listen_only` | `false` | Never send messages to the spa |
-| `notif_date_format` | `D-M-Y` | Date order in the maintenance reminders, `D-M-Y` or `Y-M-D` |
+| `notif_date_format` | `Y-M-D` | Date order in the maintenance reminders, `Y-M-D` or `D-M-Y` |
+| `time_id` | none | Time source for setting the spa clock |
+| `clock_sync` | `false` | Set the spa clock automatically, see [Spa Clock Sync](#spa-clock-sync) |
+
+### Spa Clock Sync
+
+The spa clock drifts (and reminders roll over at the spa's midnight). The component can set it
+from an ESPHome `time` source, either from the *Sync Spa Clock* button or automatically when it
+is more than 2 minutes off (at most once per hour):
+
+```yaml
+time:
+  - platform: homeassistant
+    id: ha_time
+
+gecko_spa:
+  id: spa
+  sda: GPIO8
+  scl: GPIO9
+  time_id: ha_time
+  clock_sync: true  # optional, default false
+```
+
+The command uses the same layout as the spa's clock message (year, month, day, weekday, hour,
+minute, second). The spa replies `… 01 00 03`. Automatic syncs are sent 10 s after a GO
+handshake: a clock command sent immediately after the handshake is acknowledged but ignored.
 
 ### Home Assistant Entities
 
@@ -84,13 +109,14 @@ After installation, you'll have these entities:
 | Spa Program | Select | Choose program (Away, Standard, Energy, Super Energy, Weekend) |
 | Spa Standby | Binary Sensor | Standby mode status |
 | Spa Connected | Binary Sensor | Connection status to spa |
-| Spa Time | Text Sensor | Spa's internal clock (DD/MM HH:MM:SS) |
+| Spa Time | Text Sensor | Spa's internal clock (YYYY-MM-DD HH:MM:SS, or HH:MM:SS if the pack sends no date) |
 | Spa Rinse Filter Due | Text Sensor | Due date for filter rinse (YYYY-MM-DD) |
 | Spa Clean Filter Due | Text Sensor | Due date for filter clean (YYYY-MM-DD) |
 | Spa Change Water Due | Text Sensor | Due date for water change (YYYY-MM-DD) |
 | Spa Checkup Due | Text Sensor | Due date for spa checkup (YYYY-MM-DD) |
 | Refresh Spa Status | Button | Manually request status update |
 | Restart I2C | Button | Restart the I2C driver |
+| Sync Spa Clock | Button | Set the spa clock from Home Assistant time (needs `time_id`) |
 
 ---
 
@@ -180,13 +206,15 @@ After GO is sent, the spa responds with messages that must be acknowledged:
 3. **Spa sends another 33-byte config message**
 4. **Controller replies with ACK**
 5. **Spa sends 22-byte clock message** (byte[13] = 0x4B = 'K', contains date/time)
-   - Byte 15: Day (decimal)
-   - Byte 16: Month (decimal)
+   - Byte 14: Year (from 2000, e.g. 0x1A = 2026)
+   - Byte 15: Month
+   - Byte 16: Day
    - Byte 17: Day of week (0=Sun)
    - Byte 18: Hour (hex, 24h format)
    - Byte 19: Minutes (hex)
    - Byte 20: Seconds (hex)
    - Byte 21: Checksum
+   - Example: `… 4B 1A 0B 08 00 0F 11 19 5F` = 2026-11-08, Sunday, 15:17:25. Some packs send `FF` for the date bytes.
 6. **Controller replies with ACK**
 7. **Spa sends 15-byte "LO" message**: bytes[13-14] = 0x4C 0x4F = "LO"
 8. **Handshake complete** - status messages now flow normally
@@ -280,22 +308,27 @@ Indicates current program selection.
 
 #### Notification Message (77 bytes)
 
-Maintenance reminder data, sent with byte[6] = 0x0B.
+Maintenance reminder data, sent with byte[6] = 0x0B. The spa sends it when a reminder is
+**reset** (on the keypad, or by the spa itself), not when the menu is only viewed, so the
+component stores the last values in flash and restores them after a reboot.
 
 **Entry Format (6 bytes each, starting at byte 16):**
 
 ```
-[ID] [DD] [MM] [YY] [INTERVAL_LO] [INTERVAL_HI]
+[ID] [YY] [MM] [DD] [INTERVAL_LO] [INTERVAL_HI]
 ```
 
 | Byte | Description |
 |------|-------------|
 | ID | Notification type (see below) |
-| DD | Reset day (decimal, 1-31) |
-| MM | Reset month (decimal, 1-12) |
-| YY | Reset year (2-digit, e.g., 25 for 2025) |
+| YY | Reset year (from 2000, e.g. 0x1A = 2026) |
+| MM | Reset month (1-12) |
+| DD | Reset day (1-31) |
 | INTERVAL_LO | Interval low byte |
 | INTERVAL_HI | Interval high byte |
+
+The date is year-month-day, the same order as the clock message. If your dates look wrong,
+`notif_date_format: D-M-Y` on `gecko_spa` switches back to the old interpretation.
 
 **Notification IDs:**
 
@@ -310,7 +343,7 @@ Maintenance reminder data, sent with byte[6] = 0x0B.
 
 **Due Date Calculation:** `due_date = reset_date + interval_days`
 
-**Example:** Entry `01 09 12 25 1E 00` = Rinse Filter, reset Dec 9 2025, interval 30 days → due Jan 8 2026
+**Example:** Entry `01 1A 0B 08 1E 00` = Rinse Filter, reset 2026-11-08, interval 30 days → due 2026-12-08
 
 ---
 
@@ -364,23 +397,27 @@ Changes the spa program.
 Sets the target temperature for the spa.
 
 ```
-17 0A 00 00 00 17 09 00 00 00 00 00 07 46 52 51 00 01 02 [TEMP] [CHK]
-                                                         ^^^^   ^^^
-                                                         Raw temp value
+17 0A 00 00 00 17 09 00 00 00 00 00 07 46 52 51 00 01 [TEMP_HI] [TEMP_LO] [CHK]
+                                                      ^^^^^^^^^^^^^^^^^^
+                                                      16-bit big-endian raw temp
 ```
 
 **Temperature Encoding:**
 
+Same format as the temperatures in the status message: a big-endian 16-bit value in 1/18 °C units.
+
 ```
-TEMP_RAW = (temperature_celsius × 18) - 512
+TEMP_RAW = temperature_celsius × 18
 ```
 
-| Temperature | Calculation | Raw Value |
-|-------------|-------------|-----------|
-| 26.0°C | (26 × 18) - 512 = -44 | 0xD4 |
-| 36.5°C | (36.5 × 18) - 512 = 145 | 0x91 |
-| 37.0°C | (37 × 18) - 512 = 154 | 0x9A |
-| 40.0°C | (40 × 18) - 512 = 208 | 0xD0 |
+| Temperature | Calculation | Raw Value | Bytes |
+|-------------|-------------|-----------|-------|
+| 26.0°C | 26 × 18 = 468 | 0x01D4 | `01 D4` |
+| 36.5°C | 36.5 × 18 = 657 | 0x0291 | `02 91` |
+| 37.0°C | 37 × 18 = 666 | 0x029A | `02 9A` |
+| 40.0°C | 40 × 18 = 720 | 0x02D0 | `02 D0` |
+
+> Between 28.5°C and 42.6°C the high byte is always `0x02`, which is why it was earlier mistaken for a constant.
 
 **Example - Set 37°C:**
 ```
@@ -392,7 +429,7 @@ TEMP_RAW = (temperature_celsius × 18) - 512
 ## TODO
 
 - Scheduling of economy intervals and filter cycles in programs (decoding of i2c protocol complete)
-- Cleanup notifications fix
+- Find out whether a synced spa clock stops reminders resetting at midnight ([#13](https://github.com/zteifel/esphome-gecko/issues/13))
 
 
 ## Troubleshooting

@@ -245,6 +245,13 @@ button:
           id(spa).request_status();
 
   - platform: template
+    name: "Sync Spa Clock"
+    icon: "mdi:clock-check-outline"
+    on_press:
+      - lambda: |-
+          id(spa).sync_clock();
+
+  - platform: template
     name: "Restart I2C"
     icon: "mdi:restart"
     on_press:

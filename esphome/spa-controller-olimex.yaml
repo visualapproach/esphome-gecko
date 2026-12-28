@@ -31,4 +31,5 @@ gecko_spa:
   sda: GPIO4
   scl: GPIO14
   listen_only: true  # Never send anything to the spa. Set to false when status messages arrive as expected.
-  notif_date_format: D-M-Y  # Change to Y-M-D if dates for reminders don't look right
+  time_id: ha_time  # Used by the "Sync Spa Clock" button
+  clock_sync: false  # Set to true to correct the spa clock automatically when it is more than 2 minutes off
